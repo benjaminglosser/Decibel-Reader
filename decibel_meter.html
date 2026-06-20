@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Decibel Meter</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Meter gradient background */
+        .meter-bg {
+            background: linear-gradient(to top, #22c55e 0%, #eab308 60%, #ef4444 100%);
+        }
+        
+        /* Smooth transitions for the meter mask */
+        #meter-mask {
+            transition: height 0.05s ease-out;
+        }
+
+        #peak-indicator {
+            transition: bottom 0.1s ease-out;
+        }
+    </style>
+</head>
+<body class="bg-gray-900 min-h-screen flex items-center justify-center font-sans text-white select-none">
+
+    <div class="bg-gray-800 p-8 rounded-3xl shadow-2xl w-full max-w-sm flex flex-col mx-4 relative overflow-hidden border border-gray-700">
+        
+        <!-- Header -->
+        <div class="w-full flex justify-between items-center mb-8">
+            <h1 class="text-xl font-semibold text-gray-300 tracking-wide">Decibel Meter</h1>
+            <div id="status-dot" class="w-3 h-3 rounded-full bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.8)]"></div>
+        </div>
+
+        <!-- Error Banner (Hidden by default) -->
+        <div id="error-banner" class="hidden w-full bg-red-900/50 border border-red-500 text-red-200 p-4 rounded-xl mb-6 text-sm">
+            <span class="font-bold block mb-1 text-red-400">Microphone Error:</span>
+            <span id="error-text"></span>
+        </div>
+
+        <!-- Main Display Area -->
+        <div class="flex items-end justify-between mb-8 h-56">
+            
+            <!-- Number Display -->
+            <div class="flex flex-col justify-end h-full pb-4">
+                <div class="flex items-baseline space-x-1">
+                    <span id="db-display" class="text-7xl font-bold text-white tracking-tighter tabular-nums">00</span>
+                    <span class="text-xl font-medium text-gray-400">dB</span>
+                </div>
+                <div class="text-gray-500 text-sm mt-2 font-medium tracking-wide uppercase flex items-center justify-between">
+                    <span>Peak: <span id="peak-display" class="text-gray-300">00</span></span>
+                    <button id="reset-peak" class="ml-4 text-xs bg-gray-700 hover:bg-gray-600 px-2 py-1 rounded transition-colors text-gray-300">Reset</button>
+                </div>
+            </div>
+
+            <!-- LED Visualizer Bar -->
+            <div class="relative w-12 h-full bg-gray-900 rounded-full p-1 border-2 border-gray-700 shadow-inner">
+                <!-- The colorful gradient bar -->
+                <div class="absolute bottom-1 left-1 right-1 top-1 rounded-full meter-bg overflow-hidden">
+                    <!-- The mask that hides the upper part of the gradient -->
+                    <div id="meter-mask" class="absolute top-0 left-0 right-0 bg-gray-900 w-full h-full"></div>
+                </div>
+                <!-- Peak hold line -->
+                <div id="peak-indicator" class="absolute left-0 right-0 h-1 bg-white shadow-[0_0_5px_rgba(255,255,255,1)] z-10 rounded-full" style="bottom: 4px; opacity: 0;"></div>
+            </div>
+            
+        </div>
+
+        <!-- Start/Stop Button -->
+        <button id="btn-toggle" class="w-full py-4 rounded-xl bg-blue-600 hover:bg-blue-500 font-bold text-white transition-colors active:scale-95 shadow-lg shadow-blue-900/50 uppercase tracking-wider text-sm border border-blue-400/30">
+            Start Microphone
+        </button>
+
+        <!-- Status Message -->
+        <p id="status-msg" class="text-center text-xs text-gray-500 mt-4 h-4">
+            * Estimated SPL. Requires microphone permission.
+        </p>
+    </div>
+
+    <script>
+        // DOM Elements
+        const btnToggle = document.getElementById('btn-toggle');
+        const dbDisplay = document.getElementById('db-display');
+        const peakDisplay = document.getElementById('peak-display');
+        const meterMask = document.getElementById('meter-mask');
+        const peakIndicator = document.getElementById('peak-indicator');
+        const statusDot = document.getElementById('status-dot');
+        const statusMsg = document.getElementById('status-msg');
+        const resetPeakBtn = document.getElementById('reset-peak');
+        const errorBanner = document.getElementById('error-banner');
+        const errorText = document.getElementById('error-text');
+
+        // Audio Variables
+        let audioContext;
+        let mediaStream;
+        let analyser;
+        let microphone;
+        let isRecording = false;
+        let animationId;
+        
+        // State
+        let peakDb = 0;
+        
+        // Calibration Offset
+        // Web Audio API returns negative dBFS. We add an offset to approximate standard SPL.
+        // E.g., if a loud sound is -10 dBFS, +100 offset gives ~90 dB SPL.
+        const DB_OFFSET = 100; 
+
+        async function initAudio() {
+            // Hide error banner initially
+            errorBanner.classList.add('hidden');
+            statusMsg.classList.replace('text-red-400', 'text-gray-500');
+
+            try {
+                // Browsers require HTTPS to access the microphone. 
+                // If not HTTPS or localhost, mediaDevices is undefined.
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    if (window.isSecureContext === false) {
+                        throw new Error("HTTPS Required. Browsers completely block microphones on non-secure (HTTP) websites. Please use HTTPS.");
+                    } else {
+                        throw new Error("Microphone API blocked. If you embedded this using an iframe, you must add allow=\"microphone\" to the iframe tag.");
+                    }
+                }
+
+                // Request Mic access FIRST before creating AudioContext.
+                // We also disable browser audio processing (echo cancellation, AGC) to get raw volume data.
+                const constraints = { 
+                    audio: {
+                        echoCancellation: false,
+                        autoGainControl: false,
+                        noiseSuppression: false
+                    }, 
+                    video: false 
+                };
+                mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+                
+                // Initialize Audio Context AFTER permission is granted
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                
+                // CRUCIAL FOR SAFARI/iOS: Explicitly wake up the audio context if it started suspended
+                if (audioContext.state === 'suspended') {
+                    await audioContext.resume();
+                }
+                
+                // Set up audio nodes
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = 1024; // Resolution
+                analyser.smoothingTimeConstant = 0.8; // Smooths out the jitter
+                
+                microphone = audioContext.createMediaStreamSource(mediaStream);
+                microphone.connect(analyser);
+                
+                // Start UI loop
+                isRecording = true;
+                updateUIState();
+                renderLoop();
+                
+            } catch (err) {
+                console.error("Error accessing microphone:", err);
+                
+                // Show prominent error banner
+                errorBanner.classList.remove('hidden');
+                
+                // Provide more specific error messages to help debug
+                if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+                    errorText.textContent = "Microphone permission was denied by the user. Please check your browser settings/URL bar icon and try again.";
+                    statusMsg.textContent = "Permission denied.";
+                } else {
+                    errorText.textContent = err.message;
+                    statusMsg.textContent = "Initialization failed.";
+                }
+                
+                statusMsg.classList.replace('text-gray-500', 'text-red-400');
+                
+                // Reset button state if it fails to start
+                isRecording = false;
+                updateUIState();
+            }
+        }
+
+        function stopAudio() {
+            if (mediaStream) {
+                mediaStream.getTracks().forEach(track => track.stop());
+            }
+            if (audioContext && audioContext.state !== 'closed') {
+                audioContext.close();
+            }
+            cancelAnimationFrame(animationId);
+            isRecording = false;
+            updateUIState();
+            
+            // Reset visuals
+            dbDisplay.textContent = "00";
+            meterMask.style.height = "100%";
+        }
+
+        function toggleRecording() {
+            if (isRecording) {
+                stopAudio();
+            } else {
+                statusMsg.textContent = "Requesting access...";
+                statusMsg.classList.replace('text-red-400', 'text-gray-500');
+                initAudio();
+            }
+        }
+
+        function updateUIState() {
+            if (isRecording) {
+                btnToggle.textContent = 'Stop Microphone';
+                btnToggle.classList.replace('bg-blue-600', 'bg-red-500');
+                btnToggle.classList.replace('hover:bg-blue-500', 'hover:bg-red-400');
+                btnToggle.classList.replace('shadow-blue-900/50', 'shadow-red-900/50');
+                btnToggle.classList.replace('border-blue-400/30', 'border-red-400/30');
+                
+                statusDot.classList.replace('bg-red-500', 'bg-green-500');
+                statusDot.classList.replace('shadow-[0_0_8px_rgba(239,68,68,0.8)]', 'shadow-[0_0_8px_rgba(34,197,94,0.8)]');
+                statusDot.classList.add('animate-pulse');
+                
+                statusMsg.textContent = "Monitoring audio levels...";
+            } else {
+                btnToggle.textContent = 'Start Microphone';
+                btnToggle.classList.replace('bg-red-500', 'bg-blue-600');
+                btnToggle.classList.replace('hover:bg-red-400', 'hover:bg-blue-500');
+                btnToggle.classList.replace('shadow-red-900/50', 'shadow-blue-900/50');
+                btnToggle.classList.replace('border-red-400/30', 'border-blue-400/30');
+                
+                statusDot.classList.replace('bg-green-500', 'bg-red-500');
+                statusDot.classList.replace('shadow-[0_0_8px_rgba(34,197,94,0.8)]', 'shadow-[0_0_8px_rgba(239,68,68,0.8)]');
+                statusDot.classList.remove('animate-pulse');
+                
+                statusMsg.textContent = "* Estimated SPL. Requires microphone permission.";
+            }
+        }
+
+        function renderLoop() {
+            if (!isRecording) return;
+
+            const bufferLength = analyser.fftSize;
+            const dataArray = new Float32Array(bufferLength);
+            
+            // Get raw time-domain data (waveforms)
+            analyser.getFloatTimeDomainData(dataArray);
+
+            // Calculate RMS (Root Mean Square)
+            let sumSquares = 0.0;
+            for (let i = 0; i < bufferLength; i++) {
+                sumSquares += dataArray[i] * dataArray[i];
+            }
+            const rms = Math.sqrt(sumSquares / bufferLength);
+
+            // Convert RMS to decibels. 
+            // Avoid Math.log10(0) by providing a floor to the RMS value
+            let dbfs = 20 * Math.log10(Math.max(rms, 0.0001));
+            
+            // Convert to an estimated positive SPL value
+            let estimatedDb = Math.max(0, Math.round(dbfs + DB_OFFSET));
+            
+            // Smooth out random drops to 0 when silent to make it look better
+            if (rms < 0.001) estimatedDb = Math.max(0, estimatedDb - 10);
+
+            // Update Peak
+            if (estimatedDb > peakDb) {
+                peakDb = estimatedDb;
+                peakDisplay.textContent = peakDb;
+                peakIndicator.style.opacity = 1;
+            }
+
+            // Update UI Number
+            // Format to keep it 2 digits at least
+            dbDisplay.textContent = estimatedDb.toString().padStart(2, '0');
+
+            // Update UI Bar
+            // Assuming normal range is ~30dB (quiet room) to ~110dB (concert)
+            // Let's map 30-110dB to 0-100% of the bar height
+            const minDb = 30;
+            const maxDb = 110;
+            const range = maxDb - minDb;
+            
+            let percentage = ((estimatedDb - minDb) / range) * 100;
+            percentage = Math.max(0, Math.min(100, percentage)); // Clamp 0-100
+
+            // The mask shrinks to reveal the bar underneath
+            meterMask.style.height = `${100 - percentage}%`;
+
+            // Update Peak Line Position
+            let peakPercentage = ((peakDb - minDb) / range) * 100;
+            peakPercentage = Math.max(0, Math.min(100, peakPercentage));
+            // Slight offset (4px) to account for padding/borders in the visualizer container
+            peakIndicator.style.bottom = `calc(${peakPercentage}% + 4px)`;
+
+            // Loop
+            animationId = requestAnimationFrame(renderLoop);
+        }
+
+        // Event Listeners
+        btnToggle.addEventListener('click', toggleRecording);
+        
+        resetPeakBtn.addEventListener('click', () => {
+            peakDb = 0;
+            peakDisplay.textContent = "00";
+            peakIndicator.style.opacity = 0;
+        });
+
+        // Cleanup on page unload
+        window.addEventListener('beforeunload', () => {
+            if (isRecording) stopAudio();
+        });
+    </script>
+</body>
+</html>
